@@ -504,6 +504,21 @@ class LMCacheDirectLinker(UnifiedCacheLinker):
         return True
 
     def num_completed_offloads(self) -> int:
+        if self.connector.pp_size == 1:
+            # The wrapper reduces readiness across TP before draining this queue.
+            # A nested collective here would skip ranks with no local entries.
+            ready = 0
+            for pending in self._pending_stores:
+                try:
+                    if not pending.operation.query():
+                        break
+                except Exception:
+                    logger.exception(
+                        "LMCache offload readiness polling failed for %s",
+                        pending.request_id,
+                    )
+                ready += 1
+            return ready
         if self._pending_stores:
             ready = self.connector.ready_prefix_count(
                 [pending.operation for pending in self._pending_stores]
@@ -516,6 +531,14 @@ class LMCacheDirectLinker(UnifiedCacheLinker):
         return len(self._completed_stores)
 
     def pop_completed_offload(self) -> bool:
+        if self.connector.pp_size == 1:
+            pending = self._pending_stores.popleft()
+            # The wrapper also votes on success before marking the node stored.
+            success = self.connector.complete_store(
+                pending.operation, synchronize=False
+            )
+            self.connector.finish_request(pending.request_id)
+            return success
         return self._completed_stores.popleft()
 
     def reset(self) -> None:
