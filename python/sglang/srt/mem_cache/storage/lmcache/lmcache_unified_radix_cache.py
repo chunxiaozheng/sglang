@@ -12,6 +12,7 @@ from array import array
 from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
+import numpy as np
 import torch
 from lmcache.integration.sglang.lmcache_mp_metadata import (
     LMCacheExternalFlow,
@@ -46,6 +47,14 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 
 logger = logging.getLogger(__name__)
+
+
+def _pack_radix_key(key: RadixKey) -> bytes:
+    """Pack the visible tokens into LMCache's big-endian uint32 wire buffer."""
+    token_ids = np.asarray(key.token_ids)[: len(key)]
+    if token_ids.size and (token_ids.min() < 0 or token_ids.max() > 0xFFFFFFFF):
+        raise OverflowError("LMCache token IDs must fit in uint32")
+    return token_ids.astype(">u4", copy=False).tobytes()
 
 
 class LMCacheUnifiedRadixCache(UnifiedRadixCache):
@@ -199,15 +208,16 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         req_id = request.rid
         if req_id in self._external_flows:
             return
-        local_tokens = list(matched_prefix_tokens or [])
-        token_ids = local_tokens + list(new_input_tokens)
+        token_ids = array("q", matched_prefix_tokens or ())
+        local_hit_tokens = len(token_ids)
+        token_ids.extend(new_input_tokens)
         anchor_extra_key, anchor_cache_salt = self.tree_core.prefetch_anchor_info(
             last_host_node_id
         )
         extra_key = extra_key or anchor_extra_key
         cache_salt = cache_salt or anchor_cache_salt
         key = RadixKey(
-            array("q", token_ids),
+            token_ids,
             extra_key=extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=cache_salt,
@@ -215,11 +225,10 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         ).page_aligned(self.page_size)
         if len(key) == 0:
             return
-        token_ids = key.raw_token_ids()[: len(key)]
         lookup = self.lmcache_connector.submit_lookup(
             req_id,
-            token_ids,
-            local_hit_tokens=min(len(local_tokens), len(key)),
+            _pack_radix_key(key),
+            local_hit_tokens=min(local_hit_tokens, len(key)),
             cache_salt=self.lmcache_connector.build_cache_salt(
                 cache_salt, _unescape_causal_extra_key(extra_key)
             ),
@@ -980,7 +989,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         try:
             operation = self.lmcache_connector.submit_store(
                 req.rid,
-                key.raw_token_ids()[: len(key)],
+                _pack_radix_key(key),
                 self.lmcache_connector.device_indices_by_group(
                     store_indices,
                     mamba_value=mamba_value,
