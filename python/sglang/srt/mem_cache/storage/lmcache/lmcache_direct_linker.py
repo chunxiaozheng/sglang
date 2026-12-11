@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import Future
 from typing import Any, Optional
 
@@ -36,6 +36,8 @@ from sglang.srt.utils import get_device_module
 
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
+
+_CACHED_PREFIX_LIMIT = 64
 
 
 def _pack_radix_key(key: RadixKey) -> bytes:
@@ -202,7 +204,9 @@ class LMCacheDirectLinker(UnifiedCacheLinker):
         self._pending_stores: deque[LMCacheLinkerPendingStore] = deque()
         self._completed_stores: deque[bool] = deque()
         self._offload_sequence = 0
-        self._cached_prefixes: dict[int, bytes] = {}
+        self._cached_prefixes: OrderedDict[tuple[int, str | None], bytes] = (
+            OrderedDict()
+        )
 
     def lookup(
         self,
@@ -582,32 +586,35 @@ class LMCacheDirectLinker(UnifiedCacheLinker):
         if current_node is None:
             return None
 
-        node_tokens = _pack_radix_key(current_node.key)
-        cached_prefix = self._cached_prefixes.get(current_node.parent_node_id)
-        if cached_prefix is not None:
-            packed_prefix = cached_prefix + node_tokens
-        else:
-            chunks = [node_tokens]
-            current = current_node.parent_node_id
-            while not self.cache.tree_core.is_root(current):
-                snapshot = self.cache.tree_core.snapshot_buffer_backup(
-                    current, pass_prefix_keys=False
-                )
-                if snapshot is None:
-                    return None
-                chunks.append(_pack_radix_key(snapshot.key))
-                current = snapshot.parent_node_id
-            packed_prefix = b"".join(reversed(chunks))
+        chunks = [_pack_radix_key(current_node.key)]
+        snapshot = current_node
+        while not snapshot.parent_is_root:
+            parent = (snapshot.parent_node_id, snapshot.parent_last_hash)
+            cached_prefix = self._cached_prefixes.get(parent)
+            if cached_prefix is not None:
+                self._cached_prefixes.move_to_end(parent)
+                chunks.append(cached_prefix)
+                break
+            snapshot = self.cache.tree_core.snapshot_buffer_backup(
+                snapshot.parent_node_id, pass_prefix_keys=False
+            )
+            if snapshot is None:
+                return None
+            chunks.append(_pack_radix_key(snapshot.key))
+        packed_prefix = b"".join(reversed(chunks))
 
-        # TODO: Bound this cache so interleaved request paths can be retained.
-        self._cached_prefixes.clear()
-        self._cached_prefixes[node_id] = packed_prefix
+        terminal_hash = current_node.hash_values[-1]
+        cache_key = (node_id, terminal_hash)
+        self._cached_prefixes[cache_key] = packed_prefix
+        self._cached_prefixes.move_to_end(cache_key)
+        if len(self._cached_prefixes) > _CACHED_PREFIX_LIMIT:
+            self._cached_prefixes.popitem(last=False)
         return LMCacheLinkerCollectedPrefix(
             token_bytes=packed_prefix,
             node_start=num_packed_tokens(packed_prefix) - len(current_node.key),
             extra_key=current_node.key.extra_key,
             cache_salt=current_node.key.cache_salt,
-            terminal_hash=current_node.hash_values[-1],
+            terminal_hash=terminal_hash,
         )
 
     def _finish_lookup(self, rid: str, operation: Any) -> None:
