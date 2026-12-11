@@ -9,6 +9,7 @@ import torch
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.base_prefix_cache import (
     IncLockRefResult,
+    InitLoadBackParams,
     InsertResult,
     MatchResult,
 )
@@ -146,3 +147,45 @@ def test_mamba_publication_snapshots_component_cursors(cache_class, swa_enabled)
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_external_load_declines_when_rematch_loses_reserved_prefix(cache_class):
+    cache = cache_class.__new__(cache_class)
+    cache.lmcache_connector = mock.Mock(chunk_size=256)
+    cache._forward_stream = None
+    cache._mamba_component = None
+    cache.inc_lock_ref = mock.Mock()
+    cache._allocate_external_slots = mock.Mock(return_value=torch.arange(3328))
+    cache._retire_loaded_flow = mock.Mock()
+    req = SimpleNamespace(
+        rid="swa-rematch", prefix_len=3328, cache_request_handle="handle"
+    )
+    cache.prefetch_loaded_tokens_by_reqid = {"handle": 3328}
+    cache.prefetch_loaded_storage_start_by_reqid = {"handle": 4096}
+    cache._external_flows = {
+        req.rid: SimpleNamespace(
+            key=RadixKey(list(range(7424))),
+            total_hit=7424,
+            local_hit_tokens=4096,
+            load=None,
+            anchor_node=None,
+            anchor_lock=None,
+            lookup=SimpleNamespace(request_id=req.rid),
+        )
+    }
+    # The Rust tree SWA gate can expose fewer L1 tokens when matching a
+    # shortened key than when the lookup originally matched the full key.
+    with mock.patch.object(
+        UnifiedRadixCache,
+        "match_prefix",
+        return_value=SimpleNamespace(device_prefix_len=3328, last_device_node=1),
+    ):
+        params = InitLoadBackParams(best_match_node=1, host_hit_length=4096, req=req)
+        assert cache.init_load_back(params) == (0, 1)
+
+    cache.lmcache_connector.parallel_all_reduce.assert_called_once()
+    cache._allocate_external_slots.assert_not_called()
+    cache.lmcache_connector.submit_load.assert_not_called()
+    cache._retire_loaded_flow.assert_called_once_with(req.rid)
+    assert req.storage_hit_length == 0
+    assert cache.prefetch_loaded_tokens_by_reqid == {}

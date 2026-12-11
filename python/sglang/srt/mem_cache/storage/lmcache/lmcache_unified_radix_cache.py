@@ -382,7 +382,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         if flow is None or flow.total_hit is None or flow.load is not None:
             return 0, params.best_match_node
 
-        loaded_len = self._start_external_load(flow, req)
+        loaded_len = self._start_external_load(flow, req, params.host_hit_length)
         if loaded_len is None:
             req.storage_hit_length = 0
             req.host_hit_length = 0
@@ -571,7 +571,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         return full_indices
 
     def _start_external_load(
-        self, flow: LMCacheExternalFlow, req: Req
+        self, flow: LMCacheExternalFlow, req: Req, promised_host_hit: int
     ) -> Optional[int]:
         assert flow.total_hit is not None
         assert flow.local_hit_tokens is not None
@@ -581,11 +581,31 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         if total_hit <= local_hit:
             return 0
 
-        # Pin the common L1 boundary before allocation can trigger eviction.
-        flow.anchor_node = latest.last_device_node
-        flow.anchor_lock = self.inc_lock_ref(flow.anchor_node).to_dec_params()
         num_tokens = total_hit - local_hit
-        device_indices = self._allocate_external_slots(num_tokens)
+        device_indices = None
+        # A shortened match can lose part of its L1 prefix at the SWA boundary.
+        # Lookup may already have released those chunks, so use the rank-wide
+        # allocation vote to decline the H2D before committing a partial hit.
+        if (
+            latest.device_prefix_len == local_hit
+            and req.prefix_len == local_hit
+            and num_tokens == promised_host_hit
+        ):
+            # Pin the common L1 boundary before allocation can trigger eviction.
+            flow.anchor_node = latest.last_device_node
+            flow.anchor_lock = self.inc_lock_ref(flow.anchor_node).to_dec_params()
+            device_indices = self._allocate_external_slots(num_tokens)
+        else:
+            logger.debug(
+                "LMCache L1 boundary changed for %s: lookup=%d admission=%d "
+                "rematch=%d promised=%d available=%d",
+                req.rid,
+                local_hit,
+                req.prefix_len,
+                latest.device_prefix_len,
+                promised_host_hit,
+                num_tokens,
+            )
         mamba_value = None
         allocated_mamba_for_load = False
         request_mamba_value = None
@@ -624,7 +644,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
                 self.token_to_kv_pool_allocator.state_slots.free(request_mamba_value)
             self._release_flow_anchor(flow)
             logger.debug(
-                "LMCache retrieve declined for %s: a parallel rank cannot allocate "
+                "LMCache retrieve declined for %s: a parallel rank cannot prepare "
                 "%d GPU slots",
                 flow.lookup.request_id,
                 num_tokens,
