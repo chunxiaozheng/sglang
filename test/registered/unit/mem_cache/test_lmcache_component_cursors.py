@@ -190,3 +190,40 @@ def test_external_load_declines_when_rematch_loses_reserved_prefix(cache_class):
     cache._retire_loaded_flow.assert_called_once_with(req.rid)
     assert req.storage_hit_length == 0
     assert cache.prefetch_loaded_tokens_by_reqid == {}
+
+
+@pytest.mark.parametrize(
+    ("tracked", "protected", "finished", "submits_store"),
+    [(None, 0, False, False), (256, 0, False, True),
+     (None, 256, False, True), (None, 0, True, True)],
+)
+def test_extra_buffer_mamba_store_requires_a_checkpoint(
+    cache_class, tracked, protected, finished, submits_store
+):
+    cache = cache_class.__new__(cache_class)
+    cache._mamba_component = mock.Mock()
+    cache.enable_mamba_extra_buffer = True
+    cache._publish_external_loaded_prefix = mock.Mock()
+    cache._retire_loaded_flow = mock.Mock()
+    cache._submit_store = mock.Mock()
+    cache._request_session_finish = mock.Mock()
+    req = SimpleNamespace(
+        rid="cold-chunk",
+        bidir_prefix_len=-1,
+        full_untruncated_fill_ids=list(range(512)),
+        kv=SimpleNamespace(
+            mamba_last_track_seqlen=tracked,
+            cache_protected_len=protected,
+        ),
+        finished=lambda: finished,
+    )
+
+    def checkpoint(*args, **kwargs):
+        req.kv.mamba_last_track_seqlen = None
+
+    with mock.patch.object(UnifiedRadixCache, "checkpoint", side_effect=checkpoint):
+        cache.checkpoint(req, up_to=512)
+
+    assert cache._submit_store.called is submits_store
+    cache._retire_loaded_flow.assert_called_once_with(req.rid)
+    assert cache._request_session_finish.called is finished
