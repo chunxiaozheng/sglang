@@ -190,3 +190,24 @@ def test_external_load_declines_when_rematch_loses_reserved_prefix(cache_class):
     cache._retire_loaded_flow.assert_called_once_with(req.rid)
     assert req.storage_hit_length == 0
     assert cache.prefetch_loaded_tokens_by_reqid == {}
+
+
+def test_external_load_evicts_only_missing_rows(cache_class):
+    cache, _, _ = _cache_and_request(cache_class, swa_enabled=True)
+    cache.disable = False
+    cache.components[FIRST_WINDOW].sliding_window_size = 4
+    cache.tree_components = [ComponentType.FULL, FIRST_WINDOW]
+    allocator = mock.Mock(pools_share_memory=False, hands_out_virtual_ids=False)
+    cache.token_to_kv_pool_allocator = allocator
+    allocator.full_attn_allocator.alloc.side_effect = torch.arange
+    allocator.swa_attn_allocator.alloc.side_effect = torch.arange
+    allocator.full_attn_allocator.available_size.return_value = 8
+    allocator.swa_attn_allocator.available_size.return_value = 2
+    cache._pool_available = lambda ct: 8 if ct == ComponentType.FULL else 2
+    cache._evict = mock.Mock()
+
+    assert len(cache._allocate_external_slots(12)) == 12
+    eviction = cache._evict.call_args.args[0]
+    assert eviction.num_tokens == 4
+    assert eviction.window_num_tokens == {FIRST: 2}
+    allocator.swa_attn_allocator.alloc.assert_called_once_with(4)
