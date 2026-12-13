@@ -36,6 +36,9 @@ from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
+from sglang.srt.mem_cache.unified_cache.components.mamba import (
+    branching_checkpoint_depth,
+)
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
@@ -118,6 +121,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             flow is not None
             and flow.total_hit is not None
             and flow.local_hit_tokens is not None
+            and flow.total_hit > flow.local_hit_tokens
             and flow.load is None
         ):
             # Use the shortest cross-rank L1 prefix for consistent admission.
@@ -136,6 +140,24 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
 
         total_hit = min(flow.total_hit, requested_key_len, len(flow.key))
         local_hit = result.device_prefix_len
+        full_hit = max(
+            result.full_kv_hit_length,
+            total_hit,
+            min(
+                getattr(flow.lookup, "full_hit_tokens", None) or 0,
+                requested_key_len,
+                len(flow.key),
+            ),
+        )
+        mamba_branch = (
+            branching_checkpoint_depth(
+                full_hit,
+                max(local_hit, total_hit),
+                self._mamba_component.mamba_checkpoint_grid,
+            )
+            if self._mamba_component is not None
+            else None
+        )
         skip = 0
         if flow.load is not None and not flow.prefix_published:
             # Track private slots shadowed by a concurrent tree insertion.
@@ -147,7 +169,10 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             if flow.load.result:
                 self._release_unused_loaded_slots(flow)
         if total_hit <= local_hit:
-            return result
+            return result._replace(
+                mamba_branching_seqlen=mamba_branch,
+                full_kv_hit_length=full_hit,
+            )
 
         if flow.load is None:
             external_hit = total_hit - local_hit
@@ -162,8 +187,8 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
                     else 0,
                 ),
                 mamba_host_hit_length=(1 if self._mamba_component is not None else 0),
-                mamba_branching_seqlen=None,
-                full_kv_hit_length=max(result.full_kv_hit_length, total_hit),
+                mamba_branching_seqlen=mamba_branch,
+                full_kv_hit_length=full_hit,
             )
 
         # Reuse an already submitted H2D load on the next admission attempt.
@@ -175,8 +200,8 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             host_hit_length=0,
             window_host_hit_lengths={},
             mamba_host_hit_length=0,
-            mamba_branching_seqlen=None,
-            full_kv_hit_length=max(result.full_kv_hit_length, total_hit),
+            mamba_branching_seqlen=mamba_branch,
+            full_kv_hit_length=full_hit,
         )
 
     def prefetch_from_storage(
@@ -271,13 +296,16 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
                 self.lmcache_connector.free_lookup_locks(
                     req_id, start=0, end=release_end
                 )
+            flow.total_hit = total_hit
+            flow.local_hit_tokens = local_hit_tokens
             if total_hit <= local_hit_tokens:
-                self._external_flows.pop(req_id, None)
+                # Keep hint-only lookups around for the admission-time rematch.
+                full_hint = getattr(flow.lookup, "full_hit_tokens", None) or 0
+                if self._mamba_component is None or full_hint <= local_hit_tokens:
+                    self._external_flows.pop(req_id, None)
                 self.prefetch_loaded_tokens_by_reqid[handle] = 0
                 self.prefetch_loaded_storage_start_by_reqid.pop(handle, None)
                 return True
-            flow.total_hit = total_hit
-            flow.local_hit_tokens = local_hit_tokens
             self.prefetch_loaded_tokens_by_reqid[handle] = total_hit - local_hit_tokens
             self.prefetch_loaded_storage_start_by_reqid[handle] = local_hit_tokens
 

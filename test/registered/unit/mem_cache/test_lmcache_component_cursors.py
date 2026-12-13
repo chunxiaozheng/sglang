@@ -8,9 +8,11 @@ import torch
 
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.base_prefix_cache import (
+    CacheRequestHandle,
     IncLockRefResult,
     InitLoadBackParams,
     InsertResult,
+    MatchPrefixParams,
     MatchResult,
 )
 from sglang.srt.mem_cache.kv.plan import (
@@ -152,6 +154,7 @@ if __name__ == "__main__":
 
 def test_external_load_declines_when_rematch_loses_reserved_prefix(cache_class):
     cache = cache_class.__new__(cache_class)
+    cache.window_sub_pools = mock.Mock(return_value=())
     cache.lmcache_connector = mock.Mock(chunk_size=256)
     cache._forward_stream = None
     cache._mamba_component = None
@@ -227,3 +230,38 @@ def test_extra_buffer_mamba_store_requires_a_checkpoint(
     assert cache._submit_store.called is submits_store
     cache._retire_loaded_flow.assert_called_once_with(req.rid)
     assert cache._request_session_finish.called is finished
+
+
+@pytest.mark.parametrize("joint_hit", [0, 256])
+def test_external_full_hint_only_extends_mamba_branch(cache_class, joint_hit):
+    cache = cache_class.__new__(cache_class)
+    cache.is_swa_enabled = False
+    cache._mamba_component = SimpleNamespace(mamba_checkpoint_grid=256)
+    cache.prefetch_loaded_tokens_by_reqid = {}
+    cache.prefetch_loaded_storage_start_by_reqid = {}
+    cache.window_sub_pools = mock.Mock(return_value=())
+    cache.lmcache_connector = mock.Mock(chunk_size=256)
+    cache.lmcache_connector.poll_lookup.return_value = joint_hit
+    key = RadixKey(list(range(1024)))
+    flow = SimpleNamespace(
+        total_hit=None,
+        local_hit_tokens=None,
+        load=None,
+        cancelled=False,
+        lookup=SimpleNamespace(full_hit_tokens=768),
+        key=key,
+    )
+    cache._external_flows = {"request": flow}
+    handle = mock.Mock(spec=CacheRequestHandle, rid="request")
+    req = SimpleNamespace(rid="request")
+    root_match = MatchResult(0, None, None, None)
+
+    with mock.patch.object(UnifiedRadixCache, "match_prefix", return_value=root_match):
+        assert cache.check_prefetch_progress(handle)
+        match = cache.match_prefix(MatchPrefixParams(key=key, req=req))
+
+    assert match.device_prefix_len == 0
+    assert match.host_hit_length == joint_hit
+    assert match.full_kv_hit_length == 768
+    assert match.mamba_branching_seqlen == 768
+    assert cache.prefetch_loaded_tokens_by_reqid[handle] == joint_hit
