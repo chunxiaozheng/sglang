@@ -237,6 +237,7 @@ def test_external_full_hint_only_extends_mamba_branch(cache_class, joint_hit):
     cache = cache_class.__new__(cache_class)
     cache.is_swa_enabled = False
     cache._mamba_component = SimpleNamespace(mamba_checkpoint_grid=256)
+    cache._queued_lookups = {}
     cache.prefetch_loaded_tokens_by_reqid = {}
     cache.prefetch_loaded_storage_start_by_reqid = {}
     cache.window_sub_pools = mock.Mock(return_value=())
@@ -265,3 +266,19 @@ def test_external_full_hint_only_extends_mamba_branch(cache_class, joint_hit):
     assert match.full_kv_hit_length == 768
     assert match.mamba_branching_seqlen == 768
     assert cache.prefetch_loaded_tokens_by_reqid[handle] == joint_hit
+
+
+def test_first_admission_submits_lookup_once(cache_class):
+    cache = cache_class.__new__(cache_class)
+    cache._queued_lookups = {"request": (RadixKey(list(range(256))), b"ids", 0, None)}
+    cache._external_flows = {}
+    cache._pending_stores = []
+    cache.lmcache_connector = mock.Mock()
+    cache.lmcache_connector.poll_lookup.return_value = None
+    handle = mock.Mock(spec=CacheRequestHandle, rid="request")
+    assert cache.has_pending_cache_operations()
+    assert not cache.check_prefetch_progress(handle)
+    assert not cache.check_prefetch_progress(handle)
+    cache.lmcache_connector.submit_lookup.assert_called_once_with(
+        "request", b"ids", local_hit_tokens=0, cache_salt=None
+    )

@@ -87,6 +87,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             mamba_component=self._mamba_component,
             sliding_window_size=self.sliding_window_size,
         )
+        self._queued_lookups = {}
         self._external_flows: dict[str, LMCacheExternalFlow] = {}
         self._forward_stream = forward_stream
         self._pending_stores: list[LMCachePendingStore] = []
@@ -223,7 +224,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         assert not media_identity.boundaries
         del last_hash, prefix_keys, storage_hit_end, kv_hints
         req_id = request.rid
-        if req_id in self._external_flows:
+        if req_id in self._external_flows or req_id in self._queued_lookups:
             return
         token_ids = array("q", matched_prefix_tokens or ())
         local_hit_tokens = len(token_ids)
@@ -251,21 +252,26 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
                 req_id,
             )
             return
-        lookup = self.lmcache_connector.submit_lookup(
-            req_id,
+        # Submit on the first admission pass so stores completed while
+        # the batch was full are visible to this request.
+        self._queued_lookups[req_id] = (
+            key,
             token_bytes,
-            local_hit_tokens=min(local_hit_tokens, len(key)),
-            cache_salt=self.lmcache_connector.build_cache_salt(
+            min(local_hit_tokens, len(key)),
+            self.lmcache_connector.build_cache_salt(
                 cache_salt, _unescape_causal_extra_key(extra_key)
             ),
-        )
-        self._external_flows[req_id] = LMCacheExternalFlow(
-            key=key,
-            lookup=lookup,
         )
 
     def check_prefetch_progress(self, handle: CacheRequestHandle) -> bool:
         req_id = handle.rid
+        pending = self._queued_lookups.pop(req_id, None)
+        if pending is not None:
+            key, tokens, local, salt = pending
+            lookup = self.lmcache_connector.submit_lookup(
+                req_id, tokens, local_hit_tokens=local, cache_salt=salt
+            )
+            self._external_flows[req_id] = LMCacheExternalFlow(key=key, lookup=lookup)
         flow = self._external_flows.get(req_id)
         if flow is None:
             return True
@@ -382,10 +388,11 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
                 self._finish_session_if_store_idle(rid)
 
     def has_pending_cache_operations(self) -> bool:
-        return bool(self._external_flows or self._pending_stores)
+        return bool(self._queued_lookups or self._external_flows or self._pending_stores)
 
     def _abandon_attempt(self, handle: CacheRequestHandle) -> None:
         rid = handle.rid
+        self._queued_lookups.pop(rid, None)
         self.prefetch_loaded_tokens_by_reqid.pop(handle, None)
         self.prefetch_loaded_storage_start_by_reqid.pop(handle, None)
         flow = self._external_flows.get(rid)
@@ -480,6 +487,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
                     pass
                 connector.complete_store(pending.operation, synchronize=False)
                 self.dec_lock_ref(pending.node_id, pending.lock_params)
+            self._queued_lookups.clear()
             self._external_flows.clear()
             self._pending_stores.clear()
             self._pending_store_counts.clear()
